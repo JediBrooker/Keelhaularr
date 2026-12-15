@@ -192,6 +192,17 @@ paths_overlap() {
   [[ "$first" == "$second" || "$first" == "$second"/* || "$second" == "$first"/* ]]
 }
 
+# Compose reads COMPOSE_FILE from .env. Without it, a plain `docker compose up`
+# loads compose.yml alone and starts without the mounts in compose.settings.yml.
+ensure_compose_file_setting() {
+  local env_path="$1"
+  if ! grep -q '^COMPOSE_FILE=' "$env_path"; then
+    printf '\n# Plain "docker compose" must load both files: compose.settings.yml mounts /config and the media.\nCOMPOSE_FILE=compose.yml:compose.settings.yml\n' >>"$env_path"
+  elif ! grep -q '^COMPOSE_FILE=.*compose\.settings\.yml' "$env_path"; then
+    warn "COMPOSE_FILE in .env leaves out compose.settings.yml. A plain 'docker compose up' will start without your media mounts."
+  fi
+}
+
 is_lxc=false
 if command -v systemd-detect-virt >/dev/null 2>&1 && [[ "$(systemd-detect-virt --container 2>/dev/null || true)" == "lxc" ]]; then
   is_lxc=true
@@ -330,7 +341,7 @@ fi
 COMPOSE_FILES=(-f compose.yml -f compose.settings.yml)
 
 if [[ -s .env && -s compose.yml ]]; then
-  info "Existing settings found; leaving .env and compose.yml unchanged."
+  info "Existing settings found; keeping .env and compose.yml."
 else
   printf '\n%sWeb login%s\n' "$BOLD" "$RESET"
   read_value APP_USERNAME "Login username" "captain"
@@ -367,6 +378,9 @@ else
     printf 'services:\n  keelhaularr:\n    build: .\n    container_name: keelhaularr\n'
     printf '    restart: unless-stopped\n    env_file: .env\n'
     printf '    ports:\n      - %s\n' "$(yaml_quote '8787:8787')"
+    # Repeated in compose.settings.yml. Kept here too, so settings survive even
+    # when that file is left out of the command.
+    printf '    volumes:\n      - ./config:/config\n'
     printf '    extra_hosts:\n      - %s\n' "$(yaml_quote 'host.docker.internal:host-gateway')"
     printf '    security_opt:\n      - no-new-privileges:true\n'
     printf '    healthcheck:\n      test: [CMD, wget, -q, --spider, http://127.0.0.1:8787/api/auth/status]\n'
@@ -375,6 +389,7 @@ else
   } >compose.yml
   chmod 600 compose.yml
 fi
+ensure_compose_file_setting .env
 
 ALL_DOWNLOAD_PATHS=("${RADARR_DOWNLOAD_PATHS[@]}" "${SONARR_DOWNLOAD_PATHS[@]}")
 validate_separate_paths ALL_DOWNLOAD_PATHS

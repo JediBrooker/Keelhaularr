@@ -123,6 +123,11 @@ build, before restarting the container. Let those jobs finish, or use
 Do not start new jobs while running an update. `FORCE_UPDATE=1` bypasses the
 guard for emergency recovery; unfinished durable jobs resume after restart.
 
+The installer keeps the `/config` and media mounts in `compose.settings.yml`, and
+sets `COMPOSE_FILE` in `.env` so that a plain `docker compose up -d --build` in the
+install directory loads it along with `compose.yml`. If you name files yourself with
+`-f`, name both. Starting without that file leaves Keelhaularr without your media.
+
 Older versions did not persist in-flight actions. Let any old-version deletion
 finish before installing this release for the first time.
 
