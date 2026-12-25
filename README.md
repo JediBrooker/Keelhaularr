@@ -889,7 +889,8 @@ losing it only ever keeps more torrents.
 
 ## Download automation
 
-Four further automations act on qBittorrent downloads. They are configured in
+Four further automations act on qBittorrent downloads; failed-import cleanup can
+cover Usenet downloads too. They are configured in
 **Settings → Downloads**, next to automatic recovery; links at the top of that tab
 jump to each feature. Each one:
 
@@ -964,13 +965,25 @@ application owns all of them. qBittorrent must also report it complete. It must
 pass the same ownership proof as recovery: one qBittorrent download client and
 grabbed history.
 
+**Include Usenet downloads** (off by default) applies the same steps to downloads from
+SABnzbd, NZBGet or any other Usenet client Radarr/Sonarr uses. Keelhaularr does not
+connect to that client: Radarr/Sonarr must report the download complete, it removes the
+download and its files, and the removal is confirmed from its queue. The differences:
+
+- An import blocked by a storage or path problem (an unreachable folder, a missing
+  remote path mapping, a full disk) is preserved and never struck, because the download
+  itself may be fine.
+- Category ignore lists match the category set on the download client in Radarr/Sonarr.
+  Tag and hash ignore lists and the private-tracker options apply only to torrents.
+- A saved qBittorrent connection is still required, as for the other automations.
+
 Private-tracker torrents are ignored by default. A torrent whose private flag cannot
 be read counts as private. If private torrents are not ignored, they are removed
 from Arr and blocklisted but keep seeding in qBittorrent, unless deleting them is
 also turned on. Messages containing any of the ignored phrases are left alone.
 
 ```dotenv
-FAILED_IMPORT_JSON={"enabled":false,"dryRun":true,"intervalMinutes":5,"maxStrikes":3,"forceImportAttempts":3,"ignorePrivate":true,"deletePrivate":false,"ignoredMessages":[],"ignore":{}}
+FAILED_IMPORT_JSON={"enabled":false,"dryRun":true,"includeUsenet":false,"intervalMinutes":5,"maxStrikes":3,"forceImportAttempts":3,"ignorePrivate":true,"deletePrivate":false,"ignoredMessages":[],"ignore":{}}
 ```
 
 ### Content blocker
