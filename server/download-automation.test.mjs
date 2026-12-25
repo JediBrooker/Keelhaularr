@@ -415,6 +415,85 @@ test('the content blocker skips blocked files, and removes a torrent only when e
   assert.equal(privateVerdict.verdict, 'ignored');
 });
 
+const PROGRAM_TORRENT = '9'.repeat(40);
+
+async function judgeFiles(names, policy = {}, { inspected = new Map(), isPrivate = false, priority = 1 } = {}) {
+  const config = makeConfig({ CONTENT_BLOCKER_JSON: JSON.stringify({ enabled: true, dryRun: false, listUrl: '', patterns: ['*.exe', '*.nfo'], removeWhenProgram: true, ...policy }) });
+  const { loadBlocklist } = await import('./content-blocker.mjs');
+  const files = names.map((name, index) => ({ index, name, size: 900, priority: /\.(mkv|nfo)$/.test(name) ? 1 : priority }));
+  const torrent = normalizeQbittorrentTorrent(rawTorrent({ hash: PROGRAM_TORRENT, state: 'downloading', progress: 0.2, amount_left: 800 }));
+  return judgeContent(config, torrent, contextFor(config, {
+    client: fakeClient({ files, isPrivate }),
+    queue: [queueRecord({ downloadId: PROGRAM_TORRENT, trackedDownloadState: 'downloading', trackedDownloadStatus: 'ok' })],
+    blocklist: await loadBlocklist(config.contentBlocker),
+    inspected,
+  }));
+}
+
+test('rejecting torrents that contain a program is a choice, off by default', async () => {
+  assert.equal(makeConfig().contentBlocker.removeWhenProgram, false);
+  assert.equal((await judgeFiles(['Show/Show.exe', 'Show/readme/readme.mkv'], { removeWhenProgram: false })).action, 'skip-files');
+});
+
+test('a program next to a decoy video rejects the whole torrent', async () => {
+  for (const name of ['Show/Show.exe', 'Show/Show.mkv.SCR', 'Show/setup.msi', 'Show/play.bat', 'Show/Show.lnk']) {
+    const verdict = await judgeFiles([name, 'Show/readme/readme.mkv']);
+    assert.equal(verdict.action, 'arr-remove', name);
+    assert.equal(verdict.keepInClient, false);
+    assert.match(verdict.reason, /contains a program/);
+    assert.ok(verdict.reason.includes(name.split('/').pop()), verdict.reason);
+  }
+});
+
+test('a program is rejected whatever the blocklist says, and even once it is set to not download', async () => {
+  assert.equal((await judgeFiles(['Show/Show.exe', 'Show/Show.mkv'], { patterns: ['*.nfo'] })).action, 'arr-remove');
+  assert.equal((await judgeFiles(['Show/Show.exe', 'Show/Show.mkv'], { mode: 'allowlist', patterns: ['*'] })).action, 'arr-remove');
+  assert.equal((await judgeFiles(['Show/Show.exe', 'Show/Show.mkv'], {}, { priority: 0 })).action, 'arr-remove');
+});
+
+test('other blocked files, and the marker file real RARBG releases carry, do not reject the torrent', async () => {
+  const nfo = await judgeFiles(['Show/Show.nfo', 'Show/Show.mkv']);
+  assert.equal(nfo.action, 'skip-files');
+  const rarbg = await judgeFiles(['Show/RARBG_DO_NOT_MIRROR.exe', 'Show/Show.mkv']);
+  assert.equal(rarbg.action, 'skip-files');
+  assert.deepEqual(rarbg.fileIndexes, [0]);
+  assert.equal(await judgeFiles(['Show/The.exe.Files.mkv']), null);
+});
+
+test('rejecting programs respects dry run and private torrents', async () => {
+  assert.equal((await judgeFiles(['Show/Show.exe', 'Show/Show.mkv'], { dryRun: true })).verdict, 'would-act');
+  assert.equal((await judgeFiles(['Show/Show.exe', 'Show/Show.mkv'], {}, { isPrivate: true })).verdict, 'ignored');
+});
+
+test('switching program rejection on looks again at torrents already inspected', async () => {
+  const inspected = new Map();
+  const names = ['Show/Show.exe', 'Show/Show.mkv'];
+  assert.equal(await judgeFiles(names, { removeWhenProgram: false }, { inspected, priority: 0 }), null);
+  assert.equal(inspected.size, 1);
+  assert.equal((await judgeFiles(names, {}, { inspected, priority: 0 })).action, 'arr-remove');
+});
+
+test('a torrent containing a program is removed through Arr, blocklisted, and searched for', async () => {
+  resetState();
+  state.torrents = [rawTorrent({ hash: PROGRAM_TORRENT, state: 'downloading', progress: 0.2, amount_left: 800 })];
+  state.files[PROGRAM_TORRENT] = [
+    { index: 0, name: 'Show/Show.exe', size: 900, priority: 1, progress: 0 },
+    { index: 1, name: 'Show/readme/readme.mkv', size: 100, priority: 1, progress: 0 },
+  ];
+  state.queue = [queueRecord({ downloadId: PROGRAM_TORRENT.toUpperCase(), trackedDownloadState: 'downloading', trackedDownloadStatus: 'ok' })];
+  state.history = [{ id: 93, eventType: 'grabbed', downloadId: PROGRAM_TORRENT.toUpperCase(), movieId: 7, date: new Date().toISOString() }];
+  activeConfig = makeConfig({ CONTENT_BLOCKER_JSON: JSON.stringify({ enabled: true, dryRun: false, listUrl: '', patterns: ['*.exe'], removeWhenProgram: true }) });
+  const { contentBlocker } = await tickAutomation(activeConfig, createDownloadCleanupJob, { features: ['contentBlocker'] });
+  assert.equal(contentBlocker.decisions[0].verdict, 'act', contentBlocker.decisions[0].detail);
+  const job = listJobs().find((value) => value.items[0].candidate.hash === PROGRAM_TORRENT);
+  const [item] = (await waitForJob(job.id)).items;
+  assert.equal(item.status, 'complete', item.error ?? '');
+  assert.equal(state.torrents.length, 0);
+  const deletion = state.requests.find((request) => request.method === 'DELETE');
+  assert.match(deletion.search, /blocklist=true/);
+  assert.deepEqual(state.commands.map((command) => command.name), ['MoviesSearch']);
+});
+
 test('seeding rules: ratio, seed time, inactivity, minimums, and never a download still being imported', async () => {
   const now = Date.now();
   const rule = { category: 'tv', maxRatio: 1, minSeedHours: 2, maxSeedHours: 48, maxInactiveDays: 7, minSeeders: 0, deleteFiles: false };

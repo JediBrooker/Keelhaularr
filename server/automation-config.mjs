@@ -126,6 +126,7 @@ export function contentBlockerPolicy(value) {
     patterns: stringList(input.patterns, 'Content blocker patterns', { maxItems: 2000 }),
     ignorePrivate: booleanValue(input.ignorePrivate, 'Ignore private torrents', true),
     removeWhenAllBlocked: booleanValue(input.removeWhenAllBlocked, 'Remove torrents whose every file is blocked', true),
+    removeWhenProgram: booleanValue(input.removeWhenProgram, 'Reject torrents that contain a program', false),
     syncExcludedFileNames: booleanValue(input.syncExcludedFileNames, 'Blocklist sync', false),
     ignore: ignoreListPolicy(input.ignore, 'Content blocker ignore list'),
   };

@@ -9,11 +9,16 @@ import { createJsonStore } from './state.mjs';
  * whose name matches the blocklist - executables, shortcuts, scripts, archives, samples -
  * is set to "do not download". A torrent whose every file is blocked has nothing worth
  * keeping, so Radarr/Sonarr removes and blocklists it and searches again, through the
- * same pipeline as recovery. Names are all that can be checked: what is inside an
- * archive is unknowable until it has downloaded, which is why the default list blocks
- * archive types outright.
+ * same pipeline as recovery. Optionally, one program is enough to do the same. Names are
+ * all that can be checked: what is inside an archive is unknowable until it has
+ * downloaded, which is why the default list blocks archive types outright.
  */
 export const RULE = 'content-blocked';
+// Files Windows runs when opened. No film or episode needs one, so a torrent carrying one
+// is not the release it claims to be, and the video beside it is usually a decoy.
+const PROGRAM_FILE = /\.(?:exe|scr|msi|com|pif|bat|cmd|vbs|ps1|hta|lnk)$/i;
+// Genuine RARBG releases carry this marker. It is still skipped by the blocklist.
+const HARMLESS_PROGRAMS = new Set(['rarbg_do_not_mirror.exe']);
 const MAX_LIST_BYTES = 2 * 1024 * 1024;
 const MAX_LIST_LINES = 20000;
 const listStore = createJsonStore('content-blocklist.json', {
@@ -63,6 +68,11 @@ export function blockingPattern(name, compiled, mode = 'blocklist') {
   const match = compiled.patterns.find((pattern) => pattern.expression.test(file));
   if (mode === 'allowlist') return match ? null : 'not on the allowlist';
   return match ? match.source : null;
+}
+
+function isProgram(name) {
+  const file = baseName(name);
+  return PROGRAM_FILE.test(file) && !HARMLESS_PROGRAMS.has(file.toLowerCase());
 }
 
 export function blocklistStatus() {
@@ -130,46 +140,54 @@ export async function judgeContent(config, torrent, context) {
   if (!entries.length) return null;
   if (torrent.recoveryFieldsValid !== true || !(torrent.amount_left > 0 || torrent.progress < 1)) return null;
   if (['metaDL', 'forcedMetaDL'].includes(torrent.state)) return null;
-  if (context.inspected?.get(hash) === context.blocklist.identity) return null;
+  // Rejecting programs judges the same files differently, so switching it on looks again.
+  const version = `${context.blocklist.identity}${policy.removeWhenProgram ? ':programs' : ''}`;
+  if (context.inspected?.get(hash) === version) return null;
   const base = { rule: RULE, hash, title: torrent.name, category: torrent.category, app: entries[0].app };
   const ignored = ignoredReason(config, torrent, policy.ignore, 'content blocker ignore list');
   if (ignored) return { ...base, verdict: 'ignored', detail: ignored };
   const isPrivate = await context.client.isPrivate(torrent) !== false;
   if (isPrivate && policy.ignorePrivate) {
-    context.inspected?.set(hash, context.blocklist.identity);
+    context.inspected?.set(hash, version);
     return { ...base, verdict: 'ignored', detail: 'It is from a private tracker (or its private flag could not be read), and private torrents are ignored.' };
   }
 
   const files = await context.client.files(torrent.hash);
   if (!files.length) return null;
-  const blocked = files
-    .map((file) => ({ ...file, pattern: blockingPattern(file.name, context.blocklist, policy.mode) }))
-    .filter((file) => file.pattern);
-  // Clean, or already handled: nothing more to look at until the list changes.
-  const toSkip = blocked.filter((file) => file.priority !== 0);
-  if (blocked.length < files.length && !toSkip.length) {
-    if (context.commit) context.inspected?.set(hash, context.blocklist.identity);
-    return null;
-  }
-  const example = `${baseName(blocked[0].name)} matches ${blocked[0].pattern}`;
-  if (blocked.length === files.length && policy.removeWhenAllBlocked) {
+  const removal = (matches, reason) => {
     if (new Set(entries.map((entry) => entry.app)).size !== 1) {
-      return { ...base, verdict: 'preserved', detail: 'Every file is blocked, but more than one Radarr/Sonarr app lists this download, so which one owns it is unclear.' };
+      return { ...base, verdict: 'preserved', detail: `${reason} More than one Radarr/Sonarr app lists this download, so which one owns it is unclear.` };
     }
-    const reason = `Every one of its ${files.length} file${files.length === 1 ? ' is' : 's are'} blocked (${example}).`;
     return {
       ...base,
       verdict: policy.dryRun ? 'would-act' : 'act',
       action: 'arr-remove',
       keepInClient: false,
       isPrivate,
-      blockedFiles: blocked.slice(0, 20).map((file) => ({ name: file.name, pattern: file.pattern })),
+      blockedFiles: matches.slice(0, 20).map((file) => ({ name: file.name, pattern: file.pattern })),
       reason,
       detail: `${reason} ${policy.dryRun ? 'Would be' : 'Will be'} removed, blocklisted, and searched for again.`,
     };
+  };
+  const programs = policy.removeWhenProgram
+    ? files.filter((file) => isProgram(file.name)).map((file) => ({ ...file, pattern: 'program' }))
+    : [];
+  if (programs.length) return removal(programs, `It contains a program (${baseName(programs[0].name)}).`);
+  const blocked = files
+    .map((file) => ({ ...file, pattern: blockingPattern(file.name, context.blocklist, policy.mode) }))
+    .filter((file) => file.pattern);
+  // Clean, or already handled: nothing more to look at until the list changes.
+  const toSkip = blocked.filter((file) => file.priority !== 0);
+  if (blocked.length < files.length && !toSkip.length) {
+    if (context.commit) context.inspected?.set(hash, version);
+    return null;
+  }
+  const example = `${baseName(blocked[0].name)} matches ${blocked[0].pattern}`;
+  if (blocked.length === files.length && policy.removeWhenAllBlocked) {
+    return removal(blocked, `Every one of its ${files.length} file${files.length === 1 ? ' is' : 's are'} blocked (${example}).`);
   }
   if (!toSkip.length) {
-    if (context.commit) context.inspected?.set(hash, context.blocklist.identity);
+    if (context.commit) context.inspected?.set(hash, version);
     return null;
   }
   const reason = `${toSkip.length} of its ${files.length} files ${toSkip.length === 1 ? 'is' : 'are'} blocked (${example}).`;
