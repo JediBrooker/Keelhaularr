@@ -995,6 +995,13 @@ names match the blocklist are set to **do not download**, and the rest of the
 torrent carries on. A torrent whose every file is blocked is removed, blocklisted,
 and searched for again.
 
+**Remove a torrent that contains a program** (off by default) rejects the whole torrent
+instead when any file is one Windows would run: `.exe`, `.scr`, `.msi`, `.com`, `.pif`,
+`.bat`, `.cmd`, `.vbs`, `.ps1`, `.hta` or `.lnk`. Fake releases often pair one with a
+decoy video, which would otherwise carry on and be imported. This applies whatever the
+blocklist says. The one exception is `RARBG_DO_NOT_MIRROR.exe`, a marker found in genuine
+RARBG releases, which is still skipped if the blocklist matches it.
+
 The list is Cleanuparr's by default, fetched from its URL and refreshed every six
 hours. A failed refresh keeps the last good copy, and without any copy the blocker
 acts on nothing. Each line is a wildcard pattern (`*.exe`, `*sample.mkv`, `Trailer.*`)
@@ -1014,7 +1021,7 @@ copied, because qBittorrent does not understand them. This changes a qBittorrent
 setting, which is why it has its own switch.
 
 ```dotenv
-CONTENT_BLOCKER_JSON={"enabled":false,"dryRun":true,"intervalSeconds":60,"mode":"blocklist","listUrl":"https://cleanuparr.pages.dev/static/blacklist","refreshHours":6,"patterns":[],"ignorePrivate":true,"removeWhenAllBlocked":true,"syncExcludedFileNames":false,"ignore":{}}
+CONTENT_BLOCKER_JSON={"enabled":false,"dryRun":true,"intervalSeconds":60,"mode":"blocklist","listUrl":"https://cleanuparr.pages.dev/static/blacklist","refreshHours":6,"patterns":[],"ignorePrivate":true,"removeWhenAllBlocked":true,"removeWhenProgram":false,"syncExcludedFileNames":false,"ignore":{}}
 ```
 
 ### Seeding cleanup

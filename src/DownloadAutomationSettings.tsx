@@ -32,7 +32,7 @@ export interface AutomationSettings {
   };
   contentBlocker: {
     enabled: boolean; dryRun: boolean; intervalSeconds: number; mode: 'blocklist' | 'allowlist'; listUrl: string;
-    refreshHours: number; patterns: string[]; ignorePrivate: boolean; removeWhenAllBlocked: boolean;
+    refreshHours: number; patterns: string[]; ignorePrivate: boolean; removeWhenAllBlocked: boolean; removeWhenProgram: boolean;
     syncExcludedFileNames: boolean; ignore: IgnoreList;
   };
   seedingCleanup: { enabled: boolean; dryRun: boolean; intervalMinutes: number; rules: SeedingRule[]; ignore: IgnoreList };
@@ -75,7 +75,7 @@ export interface AutomationForm {
   };
   contentBlocker: {
     enabled: boolean; dryRun: boolean; intervalSeconds: string; mode: 'blocklist' | 'allowlist'; listUrl: string;
-    refreshHours: string; patternsText: string; ignorePrivate: boolean; removeWhenAllBlocked: boolean;
+    refreshHours: string; patternsText: string; ignorePrivate: boolean; removeWhenAllBlocked: boolean; removeWhenProgram: boolean;
     syncExcludedFileNames: boolean; ignore: IgnoreForm;
   };
   seedingCleanup: { enabled: boolean; dryRun: boolean; intervalMinutes: string; rules: SeedingRuleRow[]; ignore: IgnoreForm };
@@ -126,7 +126,7 @@ export function automationForm(settings: AutomationSettings): AutomationForm {
     contentBlocker: {
       enabled: blocker.enabled, dryRun: blocker.dryRun, intervalSeconds: text(blocker.intervalSeconds), mode: blocker.mode,
       listUrl: blocker.listUrl, refreshHours: text(blocker.refreshHours), patternsText: blocker.patterns.join('\n'),
-      ignorePrivate: blocker.ignorePrivate, removeWhenAllBlocked: blocker.removeWhenAllBlocked,
+      ignorePrivate: blocker.ignorePrivate, removeWhenAllBlocked: blocker.removeWhenAllBlocked, removeWhenProgram: blocker.removeWhenProgram,
       syncExcludedFileNames: blocker.syncExcludedFileNames, ignore: ignoreForm(blocker.ignore),
     },
     seedingCleanup: {
@@ -187,7 +187,7 @@ export function automationPayload(form: AutomationForm) {
       mode: blocker.mode, listUrl: blocker.listUrl.trim(),
       refreshHours: number(blocker.refreshHours, 'Content blocker list refresh'),
       patterns: lines(blocker.patternsText), ignorePrivate: blocker.ignorePrivate,
-      removeWhenAllBlocked: blocker.removeWhenAllBlocked, syncExcludedFileNames: blocker.syncExcludedFileNames,
+      removeWhenAllBlocked: blocker.removeWhenAllBlocked, removeWhenProgram: blocker.removeWhenProgram, syncExcludedFileNames: blocker.syncExcludedFileNames,
       ignore: ignorePayload(blocker.ignore),
     },
     seedingCleanup: {
@@ -500,6 +500,7 @@ export function DownloadAutomationSettings({ form, categories, statusRevision, o
       </div>
       <label className="check-row"><input type="checkbox" checked={blocker.ignorePrivate} onChange={(event) => set('contentBlocker', { ignorePrivate: event.target.checked })} />Ignore private-tracker torrents</label>
       <label className="check-row"><input type="checkbox" checked={blocker.removeWhenAllBlocked} onChange={(event) => set('contentBlocker', { removeWhenAllBlocked: event.target.checked })} />Remove and blocklist a torrent when every file is blocked</label>
+      <label className="check-row"><input type="checkbox" checked={blocker.removeWhenProgram} onChange={(event) => set('contentBlocker', { removeWhenProgram: event.target.checked })} />Remove and blocklist a torrent that contains a program (.exe, .scr, .msi, .bat, .lnk and similar), even beside a video</label>
       <label className="check-row"><input type="checkbox" checked={blocker.syncExcludedFileNames} onChange={(event) => set('contentBlocker', { syncExcludedFileNames: event.target.checked })} />Blocklist sync: copy the wildcard patterns into qBittorrent's own excluded file names (changes a qBittorrent preference)</label>
       <IgnoreEditor title="Content blocker ignore list" value={blocker.ignore} categories={categories} onChange={(ignore) => set('contentBlocker', { ignore })} />
     </section>
