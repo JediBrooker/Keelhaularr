@@ -37,6 +37,8 @@ const state = {
   commands: [],
   ntfy: [],
   ntfyStatus: 200,
+  usenetClientEnabled: true,
+  queueKeepsRemoved: false,
 };
 
 function resetState() {
@@ -44,6 +46,7 @@ function resetState() {
     torrents: [], files: {}, queue: [], history: [], manualImport: [], altSpeed: false,
     preferences: { excluded_file_names_enabled: false, excluded_file_names: '' },
     requests: [], commands: [], ntfy: [], ntfyStatus: 200,
+    usenetClientEnabled: true, queueKeepsRemoved: false,
   });
 }
 
@@ -106,7 +109,10 @@ const server = http.createServer(async (request, response) => {
     const endpoint = arr[1];
     if (endpoint === 'queue/details') return json(response, state.queue);
     if (endpoint === 'downloadclient') {
-      return json(response, [{ id: 2, name: 'qBittorrent', enable: true, implementation: 'QBittorrent', protocol: 'torrent' }]);
+      return json(response, [
+        { id: 2, name: 'qBittorrent', enable: true, implementation: 'QBittorrent', protocol: 'torrent' },
+        { id: 3, name: 'SABnzbd', enable: state.usenetClientEnabled, implementation: 'Sabnzbd', protocol: 'usenet', fields: [{ name: 'movieCategory', value: 'movies' }] },
+      ]);
     }
     if (endpoint === 'history') {
       const downloadId = url.searchParams.get('downloadId');
@@ -124,7 +130,7 @@ const server = http.createServer(async (request, response) => {
     if (queueDelete && request.method === 'DELETE') {
       const record = state.queue.find((value) => value.id === Number(queueDelete[1]));
       if (!record) return json(response, { message: 'not found' }, 404);
-      state.queue = state.queue.filter((value) => value.downloadId !== record.downloadId);
+      if (!state.queueKeepsRemoved) state.queue = state.queue.filter((value) => value.downloadId !== record.downloadId);
       if (url.searchParams.get('removeFromClient') === 'true') {
         state.torrents = state.torrents.filter((torrent) => torrent.hash !== record.downloadId.toLowerCase());
       }
@@ -510,6 +516,159 @@ test('a failed import is removed through Arr, blocklisted, searched for, and not
   const status = automationStatus(activeConfig, { jobs: listJobs() });
   assert.equal(status.failedImports.history.doneCount, 1);
   assert.ok(status.failedImports.decisions.some((decision) => decision.verdict === 'act'));
+});
+
+const NZB_ID = 'SABnzbd_nzo_AbC123';
+
+function usenetRecord(overrides = {}) {
+  return queueRecord({
+    id: 52,
+    downloadId: NZB_ID,
+    protocol: 'usenet',
+    downloadClient: 'SABnzbd',
+    status: 'completed',
+    statusMessages: [{ title: 'Some.Movie.2024.2160p.mp4', messages: ['Not an upgrade for existing movie file. Existing quality: Bluray-1080p. New Quality Bluray-720p.'] }],
+    ...overrides,
+  });
+}
+
+function usenetState(id, overrides = {}) {
+  resetState();
+  state.queue = [usenetRecord({ downloadId: id, ...overrides })];
+  state.history = [{ id: 92, eventType: 'grabbed', downloadId: id, movieId: 7, date: new Date().toISOString() }];
+}
+
+function usenetConfig(policy = {}, overrides = {}) {
+  return makeConfig({
+    FAILED_IMPORT_JSON: JSON.stringify({ enabled: true, dryRun: false, includeUsenet: true, maxStrikes: 1, forceImportAttempts: 0, ...policy }),
+    ...overrides,
+  });
+}
+
+const judgeUsenet = async (config, enqueue = null) => (
+  await tickAutomation(config, enqueue, { features: ['failedImports'] })).failedImports;
+
+test('Usenet downloads are left out of failed-import cleanup until they are included', async () => {
+  usenetState('SABnzbd_nzo_off');
+  assert.equal(makeConfig().failedImports.includeUsenet, false);
+  assert.throws(() => makeConfig({ FAILED_IMPORT_JSON: '{"includeUsenet":"yes"}' }), /true or false/);
+  assert.deepEqual((await judgeUsenet(usenetConfig({ includeUsenet: false }))).decisions, []);
+});
+
+test('a stuck Usenet import is struck, removed through Arr, blocklisted, and searched for once', async () => {
+  usenetState(NZB_ID);
+  const otherHash = '8'.repeat(40);
+  state.torrents = [rawTorrent({ hash: otherHash })];
+  activeConfig = usenetConfig({ maxStrikes: 2 });
+  assert.equal((await judgeUsenet(activeConfig, createDownloadCleanupJob)).decisions[0].verdict, 'strike');
+  const second = await judgeUsenet(activeConfig, createDownloadCleanupJob);
+  assert.equal(second.error, null);
+  assert.equal(second.decisions[0].verdict, 'act', second.decisions[0].detail);
+
+  const job = listJobs().find((value) => value.items[0].candidate.downloadId === NZB_ID);
+  assert.ok(job, 'a durable job was created');
+  const [item] = (await waitForJob(job.id)).items;
+  assert.equal(item.status, 'complete', item.error ?? '');
+  assert.equal(item.phase, 'search_queued');
+  const deletions = state.requests.filter((request) => request.method === 'DELETE');
+  assert.deepEqual(deletions.map((request) => request.path), ['/radarr/api/v3/queue/52']);
+  assert.match(deletions[0].search, /removeFromClient=true/);
+  assert.match(deletions[0].search, /blocklist=true/);
+  assert.deepEqual(state.commands.map((command) => [command.name, command.movieIds]), [['MoviesSearch', [7]]]);
+  assert.equal(state.torrents.length, 1, 'qBittorrent is untouched');
+});
+
+test('a Usenet dry run says what it would do and removes nothing', async () => {
+  usenetState('SABnzbd_nzo_dry');
+  const result = await judgeUsenet(usenetConfig({ dryRun: true }), () => assert.fail('a dry run starts no job'));
+  assert.equal(result.decisions[0].verdict, 'would-act');
+  assert.equal(state.queue.length, 1);
+});
+
+test('a Usenet download that Arr can still import is offered as a forced import first', async () => {
+  usenetState('SABnzbd_nzo_force');
+  state.manualImport = [{ path: '/usenet/movie.mkv', movie: { id: 7 }, rejections: [] }];
+  const result = await judgeUsenet(usenetConfig({ forceImportAttempts: 1 }));
+  assert.equal(result.decisions[0].verdict, 'attempt');
+  assert.deepEqual(state.commands.map((command) => [command.name, command.files[0].downloadId]), [['ManualImport', 'SABnzbd_nzo_force']]);
+});
+
+test('an unfinished Usenet download is preserved', async () => {
+  usenetState('SABnzbd_nzo_busy', { status: 'downloading' });
+  const { decisions } = await judgeUsenet(usenetConfig());
+  assert.equal(decisions[0].verdict, 'preserved');
+  assert.match(decisions[0].detail, /not finished/);
+});
+
+test('a Usenet download Arr cannot reach is preserved, because the files may be fine', async () => {
+  for (const [index, message] of [
+    'Import failed, path does not exist or is not accessible by Radarr: /data/usenet/complete/movies/X. Ensure the path exists',
+    '[/remote/X] is not a valid local path. You may need a Remote Path Mapping.',
+    'Not enough free space',
+    "Access to the path '/data/media/movies/X' is denied.",
+  ].entries()) {
+    usenetState(`SABnzbd_nzo_path${index}`, { statusMessages: [{ title: 'X', messages: [message] }] });
+    const { decisions } = await judgeUsenet(usenetConfig());
+    assert.equal(decisions[0].verdict, 'preserved', message);
+  }
+});
+
+test('Usenet honours ignored messages and the category its download client uses', async () => {
+  usenetState('SABnzbd_nzo_ignored');
+  assert.equal((await judgeUsenet(usenetConfig({ ignoredMessages: ['not an upgrade'] }))).decisions[0].verdict, 'ignored');
+  const { decisions } = await judgeUsenet(usenetConfig({}, { DOWNLOAD_IGNORE_JSON: '{"categories":["movies"]}' }));
+  assert.equal(decisions[0].verdict, 'ignored');
+  assert.match(decisions[0].detail, /"movies"/);
+});
+
+test('a Usenet download without one enabled client to prove ownership is preserved', async () => {
+  usenetState('SABnzbd_nzo_owner');
+  state.usenetClientEnabled = false;
+  const { decisions } = await judgeUsenet(usenetConfig(), () => assert.fail('nothing should be queued'));
+  assert.equal(decisions[0].verdict, 'preserved');
+  assert.match(decisions[0].detail, /enabled Usenet download client/);
+});
+
+async function runUsenetJob(id, change) {
+  let jobId = null;
+  await judgeUsenet(activeConfig, async (config, candidates) => {
+    change();
+    const job = await createDownloadCleanupJob(config, candidates);
+    jobId = job.id;
+    return job;
+  });
+  return (await waitForJob(jobId)).items[0];
+}
+
+test('a Usenet import that recovers before the job acts is preserved', async () => {
+  usenetState('SABnzbd_nzo_recovered');
+  activeConfig = usenetConfig();
+  const item = await runUsenetJob('SABnzbd_nzo_recovered', () => {
+    state.queue = [usenetRecord({ downloadId: 'SABnzbd_nzo_recovered', trackedDownloadStatus: 'ok', trackedDownloadState: 'importing' })];
+  });
+  assert.equal(item.status, 'failed');
+  assert.match(item.error, /no longer reports this import as stuck/);
+  assert.equal(state.requests.some((request) => request.method === 'DELETE'), false);
+});
+
+test('a Usenet download whose folder becomes unreachable before the job acts is preserved', async () => {
+  usenetState('SABnzbd_nzo_unmounted');
+  activeConfig = usenetConfig();
+  const item = await runUsenetJob('SABnzbd_nzo_unmounted', () => {
+    state.queue = [usenetRecord({ downloadId: 'SABnzbd_nzo_unmounted', statusMessages: [{ title: 'X', messages: ['Import failed, path does not exist or is not accessible by Radarr: /data/X'] }] })];
+  });
+  assert.equal(item.status, 'failed');
+  assert.equal(state.requests.some((request) => request.method === 'DELETE'), false);
+});
+
+test('no search is queued while Arr still lists the removed Usenet download', async () => {
+  usenetState('SABnzbd_nzo_sticky');
+  state.queueKeepsRemoved = true;
+  activeConfig = usenetConfig();
+  const item = await runUsenetJob('SABnzbd_nzo_sticky', () => {});
+  assert.equal(item.status, 'failed');
+  assert.match(item.error, /radarr's queue still lists the download/);
+  assert.deepEqual(state.commands, []);
 });
 
 test('blocked files are skipped in qBittorrent, and a finished torrent is removed by its seeding rule', async () => {

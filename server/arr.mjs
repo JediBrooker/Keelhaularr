@@ -639,15 +639,53 @@ function proveQbittorrentClient(record, downloadClients) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+// Arr removes a Usenet download from its client itself, so any enabled Usenet client will
+// do; what matters is that the queue record names exactly one.
+function proveUsenetClient(record, downloadClients) {
+  const matches = downloadClients.filter((client) => client?.enable === true
+    && client.name === record.downloadClient
+    && String(client.protocol ?? '').toLowerCase() === 'usenet');
+  return matches.length === 1 ? matches[0] : null;
+}
+
 // A code alongside the message, so the settings screen can say in plain words why a
 // stuck torrent is being left alone.
 function ownershipError(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
+const OWNERSHIP_PROTOCOLS = {
+  torrent: {
+    noun: 'torrent',
+    idPrefix: 'qbittorrent',
+    missingId: 'The qBittorrent torrent hash is missing or malformed.',
+    proveClient: proveQbittorrentClient,
+    clientCode: 'not-qbittorrent-client',
+    clientLabel: 'qBittorrent',
+  },
+  usenet: {
+    noun: 'Usenet download',
+    idPrefix: 'usenet',
+    missingId: 'The Usenet download id is missing or malformed.',
+    proveClient: proveUsenetClient,
+    clientCode: 'not-usenet-client',
+    clientLabel: 'Usenet',
+  },
+};
+
 export async function resolveQbittorrentRecoveryOwnership(config, torrent) {
+  return resolveDownloadOwnership(config, torrent, 'torrent');
+}
+
+/** The same proof for a Usenet download, whose `hash` is its client's download id. */
+export async function resolveUsenetOwnership(config, download) {
+  return resolveDownloadOwnership(config, download, 'usenet');
+}
+
+async function resolveDownloadOwnership(config, torrent, protocol) {
+  const kind = OWNERSHIP_PROTOCOLS[protocol];
   const hash = normalizedHash(torrent?.hash);
-  if (!hash) throw new Error('The qBittorrent torrent hash is missing or malformed.');
+  if (!hash) throw new Error(kind.missingId);
 
   const configuredApps = arrInstances(config).filter((instance) => instance.configured).map((instance) => instance.id);
   if (!configuredApps.length) throw ownershipError('no-arr', 'Neither Radarr nor Sonarr is configured.');
@@ -658,18 +696,18 @@ export async function resolveQbittorrentRecoveryOwnership(config, torrent) {
   })));
 
   const matches = inventories.flatMap((inventory) => inventory.queue
-    .filter((record) => String(record?.protocol ?? '').toLowerCase() === 'torrent'
+    .filter((record) => String(record?.protocol ?? '').toLowerCase() === protocol
       && normalizedHash(record?.downloadId) === hash)
     .map((record) => ({ ...inventory, record })));
   if (!matches.length) {
-    throw ownershipError('not-in-queue', `Expected a Radarr/Sonarr queue match for torrent ${torrent.hash}; found 0.`);
+    throw ownershipError('not-in-queue', `Expected a Radarr/Sonarr queue match for ${kind.noun} ${torrent.hash}; found 0.`);
   }
   // A season pack or multi-episode release is one download that Sonarr lists once per
   // episode. Those records share one owner; records spread across apps do not.
   if (new Set(matches.map((value) => value.app)).size !== 1) {
     throw ownershipError(
       'several-queue-matches',
-      `Expected one Radarr/Sonarr app to own torrent ${torrent.hash}; found ${matches.length} queue records across apps.`,
+      `Expected one Radarr/Sonarr app to own ${kind.noun} ${torrent.hash}; found ${matches.length} queue records across apps.`,
     );
   }
 
@@ -677,19 +715,19 @@ export async function resolveQbittorrentRecoveryOwnership(config, torrent) {
   if (queueIds.some((id) => !id)) throw new Error('A matching Arr queue record has an invalid id.');
   const match = matches[queueIds.indexOf(Math.min(...queueIds))];
   const queueId = positiveInteger(match.record.id);
-  const downloadClients = matches.map((value) => proveQbittorrentClient(value.record, value.downloadClients));
+  const downloadClients = matches.map((value) => kind.proveClient(value.record, value.downloadClients));
   const downloadClient = downloadClients[0];
   if (!downloadClient || downloadClients.some((client) => client?.id !== downloadClient.id)) {
     throw ownershipError(
-      'not-qbittorrent-client',
-      'The matching Arr queue record does not resolve to exactly one enabled qBittorrent download client.',
+      kind.clientCode,
+      `The matching Arr queue record does not resolve to exactly one enabled ${kind.clientLabel} download client.`,
     );
   }
 
   const history = (await listArrHistoryByDownloadId(match.connection, match.record.downloadId))
     .filter((record) => String(record?.eventType ?? '').toLowerCase() === 'grabbed');
   if (!history.length) {
-    throw ownershipError('no-grab-history', 'Arr has no grabbed history for the matching torrent, so it cannot be blocklisted safely.');
+    throw ownershipError('no-grab-history', `Arr has no grabbed history for the matching ${kind.noun}, so it cannot be blocklisted safely.`);
   }
 
   let searchIds;
@@ -728,7 +766,7 @@ export async function resolveQbittorrentRecoveryOwnership(config, torrent) {
   }
 
   return {
-    id: `qbittorrent:${hash}`,
+    id: `${kind.idPrefix}:${hash}`,
     app: match.app,
     hash,
     downloadId: match.record.downloadId,

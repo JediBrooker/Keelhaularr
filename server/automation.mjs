@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
-import { arrInstances, arrRecoveryInventory, resolveQbittorrentRecoveryOwnership } from './arr.mjs';
+import {
+  arrInstances, arrRecoveryInventory, resolveQbittorrentRecoveryOwnership, resolveUsenetOwnership,
+} from './arr.mjs';
 import { judgeContent, loadBlocklist, revalidateContent, syncExcludedFileNames, blocklistStatus } from './content-blocker.mjs';
-import { judgeFailedImport, revalidateFailedImport } from './failed-imports.mjs';
+import { judgeFailedImport, revalidateFailedImport, usenetDownloads } from './failed-imports.mjs';
 import { withQbittorrent } from './qbittorrent.mjs';
 import { judgeSeeding, revalidateSeeding } from './seeding-cleanup.mjs';
 import { createJsonStore } from './state.mjs';
@@ -102,13 +104,16 @@ function blockedBy(config, key) {
   return null;
 }
 
-/** Every configured Arr queue, keyed by torrent hash. Any failure fails the whole read. */
-export async function loadQueues(config, { inventory = arrRecoveryInventory } = {}) {
+/**
+ * Every configured Arr queue, keyed by torrent hash - or, for `protocol: 'usenet'`, by the
+ * Usenet client's download id, lowercased the same way. Any failure fails the whole read.
+ */
+export async function loadQueues(config, { inventory = arrRecoveryInventory, protocol = 'torrent' } = {}) {
   const queueByHash = new Map();
   for (const instance of arrInstances(config).filter((value) => value.configured)) {
     const { queue, downloadClients } = await inventory(config[instance.id] ?? instance);
     for (const record of queue) {
-      if (String(record?.protocol ?? '').toLowerCase() !== 'torrent') continue;
+      if (String(record?.protocol ?? '').toLowerCase() !== protocol) continue;
       const hash = normalizedHash(record?.downloadId);
       if (!hash) continue;
       if (!queueByHash.has(hash)) queueByHash.set(hash, []);
@@ -164,6 +169,7 @@ function toCandidate(config, key, decision, ownership, nowIso) {
     policyIdentity: automationPolicyIdentity(config, key),
     app: decision.app ?? 'qbittorrent',
     subtitle: FEATURES[key].label,
+    protocol: decision.protocol ?? 'torrent',
   };
   if (decision.action === 'arr-remove') {
     Object.assign(candidate, {
@@ -189,7 +195,9 @@ function toCandidate(config, key, decision, ownership, nowIso) {
 async function runFeature(config, key, context, { enqueue, commit, resolveOwnership }) {
   const feature = FEATURES[key];
   const decisions = [];
-  for (const torrent of context.torrents) {
+  const usenet = new Map(key === 'failedImports' && config.failedImports.includeUsenet
+    ? usenetDownloads(context.usenetByHash).map((download) => [download.hash, download]) : []);
+  for (const torrent of [...context.torrents, ...usenet.values()]) {
     if (!normalizedHash(torrent?.hash)) continue;
     try {
       const decision = await feature.judge(config, torrent, context);
@@ -212,7 +220,9 @@ async function runFeature(config, key, context, { enqueue, commit, resolveOwners
     let ownership = null;
     if (decision.action === 'arr-remove') {
       try {
-        ownership = await resolveOwnership(config, context.byHash.get(decision.hash));
+        ownership = decision.protocol === 'usenet'
+          ? await resolveUsenetOwnership(config, usenet.get(decision.hash))
+          : await resolveOwnership(config, context.byHash.get(decision.hash));
       } catch (error) {
         decision.verdict = 'preserved';
         decision.detail = `${decision.reason ?? decision.detail} Not removed: ${error instanceof Error ? error.message : String(error)}`;
@@ -242,11 +252,15 @@ async function evaluate(config, keys, options) {
   await open(async (client) => {
     const torrents = await client.torrents();
     const queueByHash = await (options.loadQueues ?? loadQueues)(config);
+    const usenetByHash = keys.includes('failedImports') && config.failedImports.includeUsenet
+      ? await loadQueues(config, { protocol: 'usenet' })
+      : new Map();
     const context = {
       client,
       torrents,
       byHash: new Map(torrents.map((torrent) => [normalizedHash(torrent.hash), torrent])),
       queueByHash,
+      usenetByHash,
       now,
       nowIso,
       commit: options.commit,

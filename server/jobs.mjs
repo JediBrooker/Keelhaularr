@@ -10,6 +10,7 @@ import {
   removeQbittorrentRecoveryFromArr,
   replacementProgress,
   resolveQbittorrentRecoveryOwnership,
+  resolveUsenetOwnership,
   resolveMediaRoot,
   scanArr,
   allArrCandidates,
@@ -45,6 +46,7 @@ import {
 } from './qbittorrent-recovery.mjs';
 import { listQbittorrentTorrents, withQbittorrent } from './qbittorrent.mjs';
 import { FEATURE_BY_RULE, automationPolicyIdentity, loadQueues } from './automation.mjs';
+import { usenetDownloads } from './failed-imports.mjs';
 import { notifyDownloadEvent } from './notify.mjs';
 import { createJsonStore } from './state.mjs';
 
@@ -1115,6 +1117,25 @@ async function cleanupContext(config, client) {
   return { client, queueByHash: await loadQueues(config), now: Date.now(), commit: false, inspected: null };
 }
 
+// A Usenet download is known only through Arr's queue, so its final check reads that
+// again instead of qBittorrent.
+async function revalidateUsenetRemoval(config, candidate, feature) {
+  const usenetByHash = await loadQueues(config, { protocol: 'usenet' });
+  const download = usenetDownloads(usenetByHash).find((value) => value.hash === normalizedHash(candidate.hash));
+  if (!download) throw new Error('The Usenet download left the queue before Keelhaularr acted on it, so nothing was removed or searched.');
+  await feature.revalidate(config, candidate, download, { usenetByHash, now: Date.now(), commit: false });
+  assertSameOwnership(await resolveUsenetOwnership(config, download), candidate);
+}
+
+async function revalidateTorrentRemoval(config, candidate, feature) {
+  const torrent = await currentRecoveryTorrent(config, candidate);
+  if (!torrent) throw new Error('The torrent disappeared before Keelhaularr acted on it, so nothing was removed or searched.');
+  await withQbittorrent(config.qbittorrent, async (client) => {
+    await feature.revalidate(config, candidate, torrent, await cleanupContext(config, client));
+  });
+  assertSameOwnership(await resolveQbittorrentRecoveryOwnership(config, torrent), candidate);
+}
+
 async function freshTorrent(client, hash) {
   const matches = (await client.torrents([hash])).filter((torrent) => normalizedHash(torrent.hash) === normalizedHash(hash));
   if (matches.length > 1) throw new Error('qBittorrent returned duplicate torrents for one hash.');
@@ -1128,6 +1149,9 @@ function removalOutcome(candidate) {
 }
 
 async function cleanupStillListed(config, candidate) {
+  if (candidate.protocol === 'usenet') {
+    return (await loadQueues(config, { protocol: 'usenet' })).has(normalizedHash(candidate.hash));
+  }
   if (candidate.keepInClient) return (await loadQueues(config)).has(normalizedHash(candidate.hash));
   return Boolean(await currentRecoveryTorrent(config, candidate));
 }
@@ -1141,7 +1165,7 @@ async function processCleanupArrRemoval(job, item, config, feature) {
   const connection = config[candidate.app];
   if (!connection?.configured) throw new Error(`${candidate.app} is no longer configured.`);
   const outcome = removalOutcome(candidate);
-  const where = candidate.keepInClient ? `${candidate.app}'s queue` : 'qBittorrent';
+  const where = candidate.keepInClient || candidate.protocol === 'usenet' ? `${candidate.app}'s queue` : 'qBittorrent';
 
   if (latest.phase === 'search_requested' || latest.phase === 'removed_confirmed') {
     await finishRecoverySearch(job, latest, config, outcome);
@@ -1162,12 +1186,8 @@ async function processCleanupArrRemoval(job, item, config, feature) {
   }
 
   if (latest.phase !== 'arr_removed') {
-    const torrent = await currentRecoveryTorrent(config, candidate);
-    if (!torrent) throw new Error('The torrent disappeared before Keelhaularr acted on it, so nothing was removed or searched.');
-    await withQbittorrent(config.qbittorrent, async (client) => {
-      await feature.revalidate(config, candidate, torrent, await cleanupContext(config, client));
-    });
-    assertSameOwnership(await resolveQbittorrentRecoveryOwnership(config, torrent), candidate);
+    if (candidate.protocol === 'usenet') await revalidateUsenetRemoval(config, candidate, feature);
+    else await revalidateTorrentRemoval(config, candidate, feature);
     const freshConfig = configProvider?.() ?? config;
     assertCleanupPolicyCurrent(freshConfig, candidate);
     assertCleanupConnectionsUnchanged(job, freshConfig, candidate.app);

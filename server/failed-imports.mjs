@@ -14,17 +14,28 @@ import { addAttempt, addStrike, readStrikes, strikeRule } from './strikes.mjs';
  * a forced import of whatever the application could import, then strikes the download
  * on each check it is still stuck, and once it reaches its limit hands it to the same
  * remove-blocklist-search pipeline recovery uses.
+ *
+ * Usenet downloads are judged the same way when the policy includes them. Radarr/Sonarr
+ * is the only witness for those - Keelhaularr has no connection to the Usenet client - so
+ * the queue record stands in for the torrent.
  */
 export const RULE = 'failed-import';
 const STUCK_STATES = new Set(['importpending', 'importblocked', 'failedpending']);
 const STUCK_STATUSES = new Set(['warning', 'error']);
+// Problems with the setup rather than the download: an unmounted share or a full disk
+// makes every finished download look stuck at once, and removing them would delete good
+// files. A torrent is vouched for by qBittorrent; a Usenet download has only Arr's word.
+const ENVIRONMENT_PROBLEMS = [
+  'not accessible by', 'path does not exist', 'not a valid local path', 'remote path mapping',
+  'not enough free space', 'access to the path', 'permission denied',
+];
 
 function normalizedHash(value) {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }
 
-export function isStuckImport(record) {
-  return String(record?.protocol ?? '').toLowerCase() === 'torrent'
+export function isStuckImport(record, protocol = 'torrent') {
+  return String(record?.protocol ?? '').toLowerCase() === protocol
     && STUCK_STATES.has(String(record?.trackedDownloadState ?? '').toLowerCase())
     && STUCK_STATUSES.has(String(record?.trackedDownloadStatus ?? '').toLowerCase());
 }
@@ -83,8 +94,50 @@ export async function forcedImportCommand(connection, app, downloadId) {
   return files.length ? { name: 'ManualImport', importMode: 'auto', files } : null;
 }
 
-function recordsFor(context, hash) {
-  return context.queueByHash.get(normalizedHash(hash)) ?? [];
+function protocolOf(download) {
+  return download?.protocol === 'usenet' ? 'usenet' : 'torrent';
+}
+
+function recordsFor(context, download) {
+  const queue = protocolOf(download) === 'usenet' ? context.usenetByHash : context.queueByHash;
+  return queue?.get(normalizedHash(download.hash)) ?? [];
+}
+
+// The category Arr hands its downloads to this client under, so category ignore lists
+// protect Usenet downloads too. Arr's queue does not report it per download.
+function usenetCategory(entry) {
+  const client = (entry.downloadClients ?? []).find((value) => value?.name === entry.record?.downloadClient);
+  const field = (client?.fields ?? []).find((value) => ['movieCategory', 'tvCategory'].includes(value?.name));
+  return typeof field?.value === 'string' ? field.value : null;
+}
+
+/** Usenet downloads in the shape the rule judges torrents in, one per download id. */
+export function usenetDownloads(usenetByHash) {
+  return [...usenetByHash].map(([hash, entries]) => ({
+    protocol: 'usenet',
+    hash,
+    name: entries[0].record.title,
+    category: usenetCategory(entries[0]),
+    tags: [],
+  }));
+}
+
+function isComplete(download, entries) {
+  return protocolOf(download) === 'usenet'
+    ? entries.every((entry) => String(entry.record?.status ?? '').toLowerCase() === 'completed')
+    : torrentIsComplete(download);
+}
+
+function environmentProblem(download, message) {
+  if (protocolOf(download) !== 'usenet') return false;
+  const lowered = message.toLowerCase();
+  return ENVIRONMENT_PROBLEMS.some((value) => lowered.includes(value));
+}
+
+// Private trackers are a torrent idea. For a torrent, unknown counts as private: the safe
+// answer when the flag cannot be read.
+async function countsAsPrivate(download, context) {
+  return protocolOf(download) === 'torrent' && await context.client.isPrivate(download) !== false;
 }
 
 /**
@@ -93,10 +146,11 @@ function recordsFor(context, hash) {
  */
 export async function judgeFailedImport(config, torrent, context) {
   const policy = config.failedImports;
-  const entries = recordsFor(context, torrent.hash);
-  const stuck = entries.filter((entry) => isStuckImport(entry.record));
+  const protocol = protocolOf(torrent);
+  const entries = recordsFor(context, torrent);
+  const stuck = entries.filter((entry) => isStuckImport(entry.record, protocol));
   if (!stuck.length) return null;
-  const base = { rule: RULE, hash: normalizedHash(torrent.hash), title: torrent.name, category: torrent.category };
+  const base = { rule: RULE, protocol, hash: normalizedHash(torrent.hash), title: torrent.name, category: torrent.category };
   // A season pack is one download listed once per episode; it is stuck only when every
   // record still in the queue is, and only when one application owns all of them.
   if (stuck.length !== entries.length) return null;
@@ -110,11 +164,14 @@ export async function judgeFailedImport(config, torrent, context) {
   const lowered = message.toLowerCase();
   const ignoredMessage = policy.ignoredMessages.find((value) => lowered.includes(value.toLowerCase()));
   if (ignoredMessage) return { ...base, app, verdict: 'ignored', detail: `Its message matches the ignored text "${ignoredMessage}".` };
-  if (!torrentIsComplete(torrent)) {
-    return { ...base, app, verdict: 'preserved', detail: 'qBittorrent has not finished it, so it is not an import problem yet.' };
+  if (!isComplete(torrent, entries)) {
+    const client = protocol === 'usenet' ? 'The Usenet client' : 'qBittorrent';
+    return { ...base, app, verdict: 'preserved', detail: `${client} has not finished it, so it is not an import problem yet.` };
   }
-  // Unknown counts as private: the safe answer when the flag cannot be read.
-  const isPrivate = await context.client.isPrivate(torrent) !== false;
+  if (environmentProblem(torrent, message)) {
+    return { ...base, app, verdict: 'preserved', detail: `This looks like a storage or path problem rather than a bad download, so it was not struck: ${message}` };
+  }
+  const isPrivate = await countsAsPrivate(torrent, context);
   if (isPrivate && policy.ignorePrivate) {
     return { ...base, app, verdict: 'ignored', detail: 'It is from a private tracker (or its private flag could not be read), and private torrents are ignored.' };
   }
@@ -175,15 +232,23 @@ export async function judgeFailedImport(config, torrent, context) {
 export async function revalidateFailedImport(config, candidate, torrent, context) {
   const policy = config.failedImports;
   if (!torrent) throw new Error('The torrent is no longer in qBittorrent; nothing was removed.');
-  const entries = recordsFor(context, candidate.hash);
-  if (!entries.length || !entries.every((entry) => isStuckImport(entry.record) && entry.app === candidate.app)) {
+  const protocol = protocolOf(torrent);
+  const entries = recordsFor(context, torrent);
+  if (!entries.length || !entries.every((entry) => isStuckImport(entry.record, protocol) && entry.app === candidate.app)) {
     throw new Error('Radarr/Sonarr no longer reports this import as stuck, so it was preserved.');
   }
   if (ignoredReason(config, torrent, policy.ignore, 'failed-import ignore list')) {
     throw new Error('The download is now on an ignore list, so it was preserved.');
   }
-  if (!torrentIsComplete(torrent)) throw new Error('qBittorrent no longer reports the torrent as complete; it was preserved.');
-  const isPrivate = await context.client.isPrivate(torrent) !== false;
+  if (!isComplete(torrent, entries)) {
+    throw new Error(protocol === 'usenet'
+      ? 'The Usenet client no longer reports the download as complete; it was preserved.'
+      : 'qBittorrent no longer reports the torrent as complete; it was preserved.');
+  }
+  if (environmentProblem(torrent, stuckImportMessage(entries.map((entry) => entry.record)))) {
+    throw new Error('Radarr/Sonarr now reports a storage or path problem, so the download was preserved.');
+  }
+  const isPrivate = await countsAsPrivate(torrent, context);
   if (isPrivate && policy.ignorePrivate) throw new Error('The torrent is private and private torrents are ignored; it was preserved.');
   if (isPrivate !== Boolean(candidate.isPrivate)) throw new Error('The torrent\'s private flag changed after detection; it was preserved.');
   const record = readStrikes(RULE, candidate.hash, { now: Date.now(), inactivityHours: config.strikes.inactivityHours });

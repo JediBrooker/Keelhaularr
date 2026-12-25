@@ -28,7 +28,7 @@ export interface AutomationSettings {
   strikeInactivityHours: number;
   failedImports: {
     enabled: boolean; dryRun: boolean; intervalMinutes: number; maxStrikes: number; forceImportAttempts: number;
-    ignorePrivate: boolean; deletePrivate: boolean; ignoredMessages: string[]; ignore: IgnoreList;
+    includeUsenet: boolean; ignorePrivate: boolean; deletePrivate: boolean; ignoredMessages: string[]; ignore: IgnoreList;
   };
   contentBlocker: {
     enabled: boolean; dryRun: boolean; intervalSeconds: number; mode: 'blocklist' | 'allowlist'; listUrl: string;
@@ -71,7 +71,7 @@ export interface AutomationForm {
   strikeInactivityHours: string;
   failedImports: {
     enabled: boolean; dryRun: boolean; intervalMinutes: string; maxStrikes: string; forceImportAttempts: string;
-    ignorePrivate: boolean; deletePrivate: boolean; ignoredMessagesText: string; ignore: IgnoreForm;
+    includeUsenet: boolean; ignorePrivate: boolean; deletePrivate: boolean; ignoredMessagesText: string; ignore: IgnoreForm;
   };
   contentBlocker: {
     enabled: boolean; dryRun: boolean; intervalSeconds: string; mode: 'blocklist' | 'allowlist'; listUrl: string;
@@ -120,7 +120,7 @@ export function automationForm(settings: AutomationSettings): AutomationForm {
     failedImports: {
       enabled: failed.enabled, dryRun: failed.dryRun, intervalMinutes: text(failed.intervalMinutes),
       maxStrikes: text(failed.maxStrikes), forceImportAttempts: text(failed.forceImportAttempts),
-      ignorePrivate: failed.ignorePrivate, deletePrivate: failed.deletePrivate,
+      includeUsenet: failed.includeUsenet, ignorePrivate: failed.ignorePrivate, deletePrivate: failed.deletePrivate,
       ignoredMessagesText: failed.ignoredMessages.join('\n'), ignore: ignoreForm(failed.ignore),
     },
     contentBlocker: {
@@ -178,7 +178,7 @@ export function automationPayload(form: AutomationForm) {
       intervalMinutes: number(failed.intervalMinutes, 'Failed-import check interval'),
       maxStrikes: number(failed.maxStrikes, 'Failed-import strikes'),
       forceImportAttempts: number(failed.forceImportAttempts, 'Forced import attempts'),
-      ignorePrivate: failed.ignorePrivate, deletePrivate: failed.deletePrivate,
+      includeUsenet: failed.includeUsenet, ignorePrivate: failed.ignorePrivate, deletePrivate: failed.deletePrivate,
       ignoredMessages: lines(failed.ignoredMessagesText), ignore: ignorePayload(failed.ignore),
     },
     contentBlocker: {
@@ -478,6 +478,7 @@ export function DownloadAutomationSettings({ form, categories, statusRevision, o
         <label className="field">Strikes before removal<input type="number" min="1" max="100" value={failed.maxStrikes} onChange={(event) => set('failedImports', { maxStrikes: event.target.value })} /></label>
         <label className="field">Forced import attempts first <span>0 strikes straight away</span><input type="number" min="0" max="10" value={failed.forceImportAttempts} onChange={(event) => set('failedImports', { forceImportAttempts: event.target.value })} /></label>
       </div>
+      <label className="check-row"><input type="checkbox" checked={failed.includeUsenet} onChange={(event) => set('failedImports', { includeUsenet: event.target.checked })} />Include Usenet downloads (Radarr/Sonarr deletes them from the Usenet client)</label>
       <label className="check-row"><input type="checkbox" checked={failed.ignorePrivate} onChange={(event) => set('failedImports', { ignorePrivate: event.target.checked })} />Ignore private-tracker torrents</label>
       {!failed.ignorePrivate && <label className="check-row"><input type="checkbox" checked={failed.deletePrivate} onChange={(event) => set('failedImports', { deletePrivate: event.target.checked })} />Also delete private torrents from qBittorrent (otherwise they keep seeding)</label>}
       <label className="field wide-field">Ignore imports whose message contains <span>one phrase per line</span><textarea rows={2} value={failed.ignoredMessagesText} onChange={(event) => set('failedImports', { ignoredMessagesText: event.target.value })} /></label>

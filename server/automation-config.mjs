@@ -101,6 +101,7 @@ export function failedImportPolicy(value) {
   return {
     enabled: booleanValue(input.enabled, 'Failed-import cleanup', false),
     dryRun: booleanValue(input.dryRun, 'Failed-import dry run', true),
+    includeUsenet: booleanValue(input.includeUsenet, 'Include Usenet downloads', false),
     intervalMinutes: numberValue(input.intervalMinutes, 'Failed-import check interval', 5, { min: 1, max: 1440, integer: true }),
     maxStrikes: numberValue(input.maxStrikes, 'Failed-import strikes', 3, { min: 1, max: 100, integer: true }),
     forceImportAttempts: numberValue(input.forceImportAttempts, 'Forced import attempts', 3, { min: 0, max: 10, integer: true }),
