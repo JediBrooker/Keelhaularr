@@ -132,6 +132,21 @@ install directory loads it along with `compose.yml`. If you name files yourself 
 Older versions did not persist in-flight actions. Let any old-version deletion
 finish before installing this release for the first time.
 
+### Automatic updates with Watchtower
+
+Every merge to `main` that passes its tests is published as
+`ghcr.io/jedibrooker/keelhaularr:latest`. To follow it instead of building on the
+server, replace `build: .` with `image: ghcr.io/jedibrooker/keelhaularr:latest` in
+`compose.yml` and let [Watchtower](https://watchtower.nickfedor.com/) update the
+container.
+
+Set `WATCHTOWER_LIFECYCLE_HOOKS=true` on the Watchtower container as well. The image
+then answers Watchtower's question "may I update you now?" itself: while a file job
+is queued, running or being cancelled it says no, and Watchtower tries again at its
+next check. Without that setting Watchtower restarts the container whenever a new
+image appears, job or no job. Each image is also tagged with its commit, so a server
+can be pinned to, or put back on, an exact build.
+
 Two changes in this release are worth knowing about before you update:
 
 - **Everyone is signed out once.** Sessions are now tied to the stored password,
@@ -228,7 +243,7 @@ address that reaches the provider over the internet.
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every push to `main`, every pull request, and on
-demand. Two independent jobs:
+demand. Two independent jobs, then a third that publishes:
 
 - **Typecheck, build and test** - `npm ci`, then `npm run build` (`tsc --noEmit &&
   vite build`), then `npm test`. The suite needs no services and no secrets: it spawns
@@ -237,6 +252,10 @@ demand. Two independent jobs:
 - **Docker image builds** - builds the `Dockerfile` exactly as a deployment would, so a
   change that works locally but breaks the container build is caught here rather than
   on your server.
+
+- **Publish image** - on `main` only, and only after the two jobs above pass: pushes
+  the image to `ghcr.io/jedibrooker/keelhaularr` as `latest` and under the commit's
+  hash. It is the only job with write access, and only to the package.
 
 The runner is a non-root user, unlike the container, so the two permission tests in
 `server/directories.test.mjs` that skip themselves under uid 0 do run in CI. A local
